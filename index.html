@@ -152,6 +152,8 @@ video{width:100%;border-radius:12px;background:#000;display:block}
           <div><label>সময় (সেকেন্ড)</label><input type="number" id="dur" value="10" min="1" max="60"></div>
           <div><label>কোয়ালিটি</label><select id="q"><option value="0.10">স্ট্যান্ডার্ড</option><option value="0.16" selected>হাই</option><option value="0.25">ম্যাক্স</option></select></div>
         </div>
+        <label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="turbo" style="width:auto"> ⚡ টার্বো মোড (দ্রুত 4K)</label>
+        <div id="turboNote" class="mut" style="margin:4px 0 0 26px">৪K এক্সপোর্ট কয়েকগুণ দ্রুত হয়। ⚠ মার্কেটপ্লেস/স্টকে (Adobe Stock, Shutterstock ইত্যাদি) জমা দেওয়ার জন্য <b>সাধারণ মোড (টার্বো বন্ধ)</b> বেটার — সেটায় প্রতিটি ফ্রেম পূর্ণ ৪K-তে রেন্ডার হয়, তাই ডিটেইল ও শার্পনেস সবচেয়ে ভালো।</div>
         <label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="autoDl" style="width:auto"> এক্সপোর্ট শেষ হলেই অটো ডাউনলোড হবে</label>
         <div id="usage" class="mut" style="margin-top:8px"></div>
         <button class="full" id="go">⬇ MP4 এক্সপোর্ট করুন</button>
@@ -757,11 +759,12 @@ async function capture(doc, win, ctx, W, H, lw, lh) {
 }
 
 /* ---------- Encoder ---------- */
-async function pickConfig(W, H, fps, bpp) {
+async function pickConfig(W, H, fps, bpp, turbo) {
   const codecs = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002A', 'avc1.640028', 'avc1.4d0028', 'avc1.42001f'];
   const bitrate = Math.min(120e6, Math.round(W * H * fps * bpp));
   for (const codec of codecs) {
     const cfg = { codec, width: W, height: H, bitrate, framerate: fps };
+    if (turbo) { const c2 = { ...cfg, latencyMode: 'realtime' }; try { const r2 = await VideoEncoder.isConfigSupported(c2); if (r2.supported) return c2; } catch (e) {} }
     try { const r = await VideoEncoder.isConfigSupported(cfg); if (r.supported) return cfg; } catch (e) {}
   }
   return null;
@@ -799,10 +802,11 @@ $('go').onclick = async () => {
   try {
     const fps = +$('fps').value, dur = Math.max(1, Math.min(60, +$('dur').value || 10)), bpp = +$('q').value;
     let { W, H, lw, lh } = fmt();
-    let cfg = await pickConfig(W, H, fps, bpp), note = '';
+    const turbo = $('turbo').checked;
+    let cfg = await pickConfig(W, H, fps, bpp, turbo), note = '';
     if (!cfg) for (const k of [2 / 3, 1 / 2]) {
       const w2 = Math.round(W * k / 2) * 2, h2 = Math.round(H * k / 2) * 2;
-      cfg = await pickConfig(w2, h2, fps, bpp);
+      cfg = await pickConfig(w2, h2, fps, bpp, turbo);
       if (cfg) { W = w2; H = h2; note = `⚠ ডিভাইস বড় সাইজ সাপোর্ট করেনি, ${W}×${H} এ হচ্ছে।\n`; break; }
     }
     if (!cfg) throw new Error('এই ডিভাইসে H.264 এনকোডার পাওয়া যায়নি।');
@@ -819,6 +823,10 @@ $('go').onclick = async () => {
     win.__vcAdvance(0); await new Promise(r => setTimeout(r, 200));
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
+    // Turbo: capture at ≤1920 wide (cheap), then upscale to the real W×H frame
+    const tScale = (turbo && W > 1920) ? 1920 / W : 1;
+    let rc = null, rctx = null, rW = W, rH = H;
+    if (tScale < 1) { rW = Math.round(W * tScale / 2) * 2; rH = Math.round(H * tScale / 2) * 2; rc = document.createElement('canvas'); rc.width = rW; rc.height = rH; rctx = rc.getContext('2d'); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
     const muxer = new Mp4Muxer.Muxer({ target: new Mp4Muxer.ArrayBufferTarget(), video: { codec: 'avc', width: W, height: H, frameRate: fps }, fastStart: 'in-memory' });
     let encErr = null;
     const enc = new VideoEncoder({ output: (ch, meta) => muxer.addVideoChunk(ch, meta), error: e => { encErr = e; } });
@@ -827,14 +835,15 @@ $('go').onclick = async () => {
     for (let i = 0; i < N; i++) {
       if (encErr) throw encErr;
       win.__vcAdvance(i * 1000 / fps);
-      await capture(doc, win, ctx, W, H, lw, lh);
+      if (rc) { await capture(doc, win, rctx, rW, rH, lw, lh); ctx.drawImage(rc, 0, 0, W, H); }
+      else await capture(doc, win, ctx, W, H, lw, lh);
       const fr = new VideoFrame(cv, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
       enc.encode(fr, { keyFrame: i % fps === 0 }); fr.close();
       while (enc.encodeQueueSize > 4) await new Promise(r => setTimeout(r, 5));
       if (i % 2 === 0) {
         $('fill').style.width = (i / N * 100).toFixed(1) + '%';
         const el = (performance.now() - tStart) / 1000, eta = el / (i + 1) * (N - i - 1);
-        setStatus(`${note}ফ্রেম ${i + 1}/${N} • ${W}×${H} • বাকি ≈ ${Math.ceil(eta)} সেকেন্ড`);
+        setStatus(`${note}ফ্রেম ${i + 1}/${N} • ${W}×${H}${rc ? ' ⚡' : ''} • বাকি ≈ ${Math.ceil(eta)} সেকেন্ড`);
         await new Promise(r => setTimeout(r));
       }
     }
@@ -844,7 +853,7 @@ $('go').onclick = async () => {
     blobUrl = URL.createObjectURL(blob);
     outName = `${String(Math.floor(Math.random() * 9e9) + 1e9) + String(Date.now() % 1e5).padStart(5, '0')}.mp4`;
     $('vid').src = blobUrl; $('out').classList.remove('hide'); $('fill').style.width = '100%';
-    setStatus(`${note}✅ সম্পন্ন! ${W}×${H}, ${fps}fps, ${dur}s, ${(blob.size / 1048576).toFixed(1)} MB`);
+    setStatus(`${note}✅ সম্পন্ন!${rc ? ' (⚡ টার্বো)' : ''} ${W}×${H}, ${fps}fps, ${dur}s, ${(blob.size / 1048576).toFixed(1)} MB`);
     okExport = true;
     if ($('autoDl').checked) setTimeout(() => { try { $('dl').click(); setStatus($('st').textContent + '\n⬇ ডাউনলোড শুরু হয়েছে (না এলে নিচের ডাউনলোড বাটন চাপুন)'); } catch (e) {} }, 600);
   } catch (e) { setStatus('ত্রুটি: ' + (e.message || e) + '\n(HTML-এ বাইরের ফাইল/SMIL থাকলে "প্রমট বানানোর নিয়ম" ট্যাব দেখুন।)'); }
@@ -856,6 +865,8 @@ $('go').onclick = async () => {
   busy = false; $('ticker').classList.remove('paused'); $('go').disabled = false; t0 = performance.now(); loadPreview();
 };
 try { $('autoDl').checked = localStorage.getItem('vf_autodl') !== '0'; } catch (e) { $('autoDl').checked = true; }
+try { $('turbo').checked = localStorage.getItem('vf_turbo') === '1'; } catch (e) {}
+$('turbo').onchange = () => { try { localStorage.setItem('vf_turbo', $('turbo').checked ? '1' : '0'); } catch (e) {} };
 $('autoDl').onchange = () => { try { localStorage.setItem('vf_autodl', $('autoDl').checked ? '1' : '0'); } catch (e) {} };
 $('dl').onclick = () => { const a = document.createElement('a'); a.href = blobUrl; a.download = outName; a.click(); };
 $('share').onclick = async () => {
