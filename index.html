@@ -716,7 +716,37 @@ try { new IntersectionObserver(es => { stageVisible = es[0].isIntersecting; }).o
 })(0);
 
 /* ---------- Frame capture: live DOM → SVG foreignObject → canvas ---------- */
+/* Fast path: page = one full-screen <canvas> and nothing else visible → copy it directly.
+   (Old way PNG-encoded the whole canvas every frame: very slow and memory-hungry at 4K → phones crashed.) */
+function fastCanvas(doc, win, lw, lh) {
+  try {
+    const cvs = doc.querySelectorAll('canvas'); if (cvs.length !== 1) return null;
+    const c = cvs[0]; if (c.width < 2 || c.height < 2) return null;
+    const ok = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'TITLE', 'CANVAS']);
+    for (const el of doc.body.querySelectorAll('*')) if (!ok.has(el.tagName)) return null;
+    for (const n of doc.body.childNodes) if (n.nodeType === 3 && n.textContent.trim()) return null;
+    for (const el of [doc.documentElement, doc.body]) { const st = win.getComputedStyle(el); if (st.backgroundImage !== 'none') return null; }
+    const r = c.getBoundingClientRect();
+    if (r.width < lw * 0.98 || r.height < lh * 0.98 || Math.abs(r.left) > 2 || Math.abs(r.top) > 2) return null;
+    const cs = win.getComputedStyle(c);
+    if (cs.opacity !== '1' || cs.transform !== 'none' || cs.filter !== 'none' || cs.mixBlendMode !== 'normal' || cs.visibility !== 'visible' || cs.display === 'none') return null;
+    if (doc.getAnimations().some(a => a.effect && a.effect.target && !a.effect.pseudoElement)) return null;
+    return c;
+  } catch (e) { return null; }
+}
 async function capture(doc, win, ctx, W, H, lw, lh) {
+  const fc = fastCanvas(doc, win, lw, lh);
+  if (fc) {
+    const op = c => c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent';
+    const hb0 = win.getComputedStyle(doc.documentElement).backgroundColor, bb0 = win.getComputedStyle(doc.body).backgroundColor;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = op(hb0) ? hb0 : op(bb0) ? bb0 : '#ffffff'; ctx.fillRect(0, 0, W, H);
+    const fit = win.getComputedStyle(fc).objectFit; let dw = W, dh = H, dx = 0, dy = 0;
+    if (fit === 'contain' || fit === 'cover') { const k = (fit === 'contain' ? Math.min : Math.max)(W / fc.width, H / fc.height); dw = fc.width * k; dh = fc.height * k; dx = (W - dw) / 2; dy = (H - dh) / 2; }
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(fc, dx, dy, dw, dh);
+    return;
+  }
   const live = [...doc.documentElement.querySelectorAll('*')];
   const root = doc.documentElement.cloneNode(true);
   const cl = [...root.querySelectorAll('*')];
